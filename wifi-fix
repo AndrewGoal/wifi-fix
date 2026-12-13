@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# Wi-Fi 一键修复 — 重载无线驱动 / 重启 NetworkManager，修复常见断网、卡死。
+# 驱动与接口自动探测，兼容 rtl8xxxu / rtl8192ce / iwlwifi（Intel 6205 等）。
+# 直接运行会显示菜单；也可带参数运行：wifi-fix [driver|nm|all|status]
+set -u
+
+IFACE="${WIFI_IFACE:-$(nmcli -t -f DEVICE,TYPE device status 2>/dev/null | awk -F: '$2=="wifi" {print $1; exit}')}"
+IFACE="${IFACE:-wlp3s0}"
+MODULE="${WIFI_MODULE:-$(basename "$(readlink -f "/sys/class/net/$IFACE/device/driver/module" 2>/dev/null)" 2>/dev/null)}"
+MODULE="${MODULE:-rtl8192ce}"
+LOG="$HOME/.local/state/wifi-fix.log"
+mkdir -p "$(dirname "$LOG")"
+
+say() { printf '%s\n' "$*"; }
+record() { printf '[%s] %s\n' "$(date '+%F %T')" "$*" >> "$LOG"; say "$*"; }
+notice() { notify-send "Wi-Fi 修复" "$1" 2>/dev/null || true; }
+state() { nmcli -f DEVICE,TYPE,STATE,CONNECTION device status 2>/dev/null; }
+
+# iwlwifi 是一组模块：iwlwifi 为核心，实际占用它的是 iwldvm(老卡如 6205)/iwlmvm(新卡)。
+# 卸载必须“先子后父”，加载则把核心与 companion 一起装回来。
+unload_wifi() {
+  case "$MODULE" in
+    iwlwifi)
+      for m in iwlmvm iwldvm iwlwifi; do
+        sudo modprobe -r "$m" 2>/dev/null || true
+      done
+      ! lsmod | awk '{print $1}' | grep -qx iwlwifi   # 核心仍在 = 卸载失败
+      ;;
+    *)
+      sudo modprobe -r "$MODULE"
+      ;;
+  esac
+}
+
+load_wifi() {
+  case "$MODULE" in
+    iwlwifi)
+      sudo modprobe iwlwifi || return 1
+      sudo modprobe iwldvm 2>/dev/null || sudo modprobe iwlmvm 2>/dev/null || true
+      ;;
+    *)
+      sudo modprobe "$MODULE" || return 1
+      ;;
+  esac
+}
+
+need_root() {
+  if ! sudo -v; then
+    say "拿不到管理员权限，已取消。"
+    notice "需要管理员权限，已取消"
+    exit 1
+  fi
+}
+
+wait_iface() {
+  for _ in $(seq 1 30); do
+    ip link show "$IFACE" >/dev/null 2>&1 && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+wait_nm_device() {
+  for _ in $(seq 1 30); do
+    nmcli -t -f DEVICE device status 2>/dev/null | grep -qx "$IFACE" && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+finish() {
+  say ""
+  say "当前网络状态："
+  state
+  record "$1"
+  notice "$1"
+  printf '\n按回车关闭 ...'
+  read -r _
+}
+
+action_nm() {
+  need_root
+  record "操作：重启 NetworkManager（接口 $IFACE）"
+  if ! sudo systemctl restart NetworkManager; then
+    record "失败：NetworkManager 重启失败"
+    notice "NetworkManager 重启失败"
+    return 1
+  fi
+  sleep 5
+  finish "NetworkManager 已重启"
+}
+
+action_driver() {
+  need_root
+  record "操作：重载无线驱动 $MODULE（接口 $IFACE）"
+  nmcli device disconnect "$IFACE" >/dev/null 2>&1 || true
+  sudo ip link set dev "$IFACE" down 2>/dev/null || true
+
+  if unload_wifi; then
+    say "旧模块已卸载，正在重新加载 ..."
+    if ! load_wifi; then
+      record "失败：模块重新加载失败"
+      notice "无线驱动重载失败"
+      return 1
+    fi
+  else
+    say "模块仍被占用，临时停止 NetworkManager 后重试 ..."
+    sudo systemctl stop NetworkManager
+    sudo ip link set dev "$IFACE" down 2>/dev/null || true
+    unload_wifi >/dev/null 2>&1 || true
+    if ! load_wifi; then
+      sudo systemctl start NetworkManager
+      record "失败：模块重新加载失败"
+      notice "无线驱动重载失败"
+      return 1
+    fi
+    sudo systemctl start NetworkManager
+  fi
+
+  wait_iface || { record "失败：接口 $IFACE 没有重新出现"; notice "无线接口未恢复"; return 1; }
+  wait_nm_device || true
+  nmcli device connect "$IFACE" >/dev/null 2>&1 || true
+  sleep 6
+  finish "无线驱动已重载"
+}
+
+action_all() {
+  need_root
+  record "操作：完整重置（停 NM → 重载驱动 → 起 NM）"
+  sudo systemctl stop NetworkManager
+  sudo ip link set dev "$IFACE" down 2>/dev/null || true
+  unload_wifi >/dev/null 2>&1 || true
+  if ! load_wifi; then
+    sudo systemctl start NetworkManager
+    record "失败：模块重新加载失败"
+    notice "无线驱动重载失败"
+    return 1
+  fi
+  sudo systemctl start NetworkManager
+
+  wait_iface || { record "失败：接口 $IFACE 没有重新出现"; notice "无线接口未恢复"; return 1; }
+  wait_nm_device || true
+  nmcli device connect "$IFACE" >/dev/null 2>&1 || true
+  sleep 6
+  finish "完整重置完成"
+}
+
+action_status() {
+  say "接口：$IFACE    驱动模块：$MODULE"
+  state
+  say ""
+  iw dev "$IFACE" link 2>/dev/null | head -14 || true
+}
+
+menu() {
+  clear
+  cat <<EOF
+ Wi-Fi 一键修复      (接口 $IFACE / 驱动 $MODULE)
+
+   1) 重载无线驱动       —— 推荐，效果最接近重启
+   2) 重启 NetworkManager —— 最轻微，先试这个也行
+   3) 完整重置           —— 停 NM → 重载驱动 → 起 NM，最强
+   4) 查看当前状态
+   0) 退出
+
+EOF
+  read -r -p "请选择 [1/2/3/4/0]: " choice
+  case "$choice" in
+    1) action_driver ;;
+    2) action_nm ;;
+    3) action_all ;;
+    4) action_status; printf '\n按回车返回 ...'; read -r; menu ;;
+    0) exit 0 ;;
+    *) say "无效选择"; sleep 1; menu ;;
+  esac
+}
+
+case "${1:-}" in
+  driver) action_driver ;;
+  nm) action_nm ;;
+  all) action_all ;;
+  status) action_status ;;
+  "") menu ;;
+  *) say "用法: $0 [driver|nm|all|status]"; exit 2 ;;
+esac

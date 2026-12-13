@@ -1,0 +1,11 @@
+// 可选：Omarchy 应用菜单集成。
+// 把下面这个条目并入 ~/.config/omarchy/extensions/omarchy-menu.jsonc，
+// 并把 action 里的路径改成你本机 wifi-fix 的实际位置。
+// 之后在菜单里搜 "wifi" / "无线" 即可调用。
+"system.wifi-fix": {
+  "icon": "󱚾",
+  "label": "Wi-Fi 一键修复",
+  "description": "reload wireless driver / restart NetworkManager",
+  "aliases": ["wifi", "wifi-fix", "wireless", "无线", "网络修复"],
+  "action": "omarchy-launch-or-focus-tui $HOME/.local/bin/wifi-fix"
+}
